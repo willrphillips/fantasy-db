@@ -48,7 +48,7 @@ These apply to every session, both Claude Code and Claude Chat.
 | `nfl/nflverse.py` | schedules, player_stats, rosters CSVs |
 | `nfl/am.py` / `nfl/pm.py` / `nfl/weekly.py` | the three launchd jobs |
 | `nfl/serve.py` | read-only HTTP on `100.126.114.42:8094` for Edwin |
-| `.secrets/` | gitignored; `yahoo_cookie.txt` (the live secret), `serve-key`, `yahoo.json` (retired API creds). Real files live only on the Mac. |
+| `.secrets/` | gitignored; `yahoo_cookie.txt` (the seed Will pastes), `yahoo_cookies.json` (the live jar `yahoo_web.py` keeps rotating, 2026-12-16), `serve-key`, `yahoo.json` (retired API creds). Real files live only on the Mac. |
 | `nfl.db` | gitignored; lives on the Mac |
 
 Rules that bind every NFL script: every run writes a `runs` row (crash included);

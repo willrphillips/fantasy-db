@@ -75,7 +75,7 @@ def _cookie_state(conn) -> dict:
     streak; a run that loaded Yahoo rows ends it; network errors and 'no games' say nothing."""
     state, since, checked = "unknown", None, None
     for r in conn.execute(
-            "SELECT job, started_at, ok, rows, error FROM runs WHERE job IN ('am', 'pm', 'weekly') "
+            "SELECT job, started_at, ok, rows, error FROM runs WHERE job IN ('am', 'pm', 'weekly', 'keepalive') "
             "ORDER BY id DESC LIMIT 200"):
         err = r["error"] or ""
         if "cookie dead" in err or "cookie is dead" in err:
@@ -88,8 +88,10 @@ def _cookie_state(conn) -> dict:
     out = {"state": state, "last_checked": checked}
     if state == "dead":
         out["dead_since"] = since
-        out["fix"] = ("put a fresh Cookie header in ~/fantasy-db/.secrets/yahoo_cookie.txt, "
-                      "then re-run the missed weeks: python -m nfl.pm --week N")
+        out["fix"] = ("put a fresh Cookie header in ~/fantasy-db/.secrets/yahoo_cookie.txt (a seed newer "
+                      "than the jar replaces .secrets/yahoo_cookies.json), check with "
+                      "python -m nfl.yahoo_web keepalive, then re-run the missed weeks: "
+                      "python -m nfl.am --week N and python -m nfl.pm --week N")
     return out
 
 

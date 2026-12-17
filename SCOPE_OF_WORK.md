@@ -7,6 +7,25 @@ Dated status log for fantasy-db. Newest entry first.
 > The MLB pipeline is RETIRED (2026-09-14 entry); everything below that entry is the MLB
 > record and nothing in it runs.
 
+## 2026-12-16: the Yahoo cookie keeps itself alive (jar + keep-alive)
+
+Will, 12-16 9 PM: "It's always dead. Can you fix it? Or find a new way in?"
+
+- **Root cause.** `yahoo_web.py` sent the pasted cookie as a static `Cookie:` header. In
+  requests an explicit header overrides the session jar, so every Set-Cookie Yahoo sent
+  (rotated session cookies) was dropped and never saved. Each paste lived 6 to 9 days:
+  09-15 to 09-22, 10-07 to 10-15, 10-25 to 11-02, 11-24 to 12-03 (`runs`).
+- **Decision.** Cookies ride in the session jar. `.secrets/yahoo_cookie.txt` stays the seed
+  Will pastes; `.secrets/yahoo_cookies.json` is the live jar, saved after every good page,
+  never after a login redirect. A newer seed replaces the jar.
+- **Decision.** `nfl-keepalive` (launchd, 09:15 and 21:15) loads one league page and writes
+  a `runs` row; `/status` counts it, so the cookie state is fresh daily, not only on game days.
+- **Not proven yet.** Durability shows only once a seed outlives ~9 days. Fallback if not:
+  a persistent Playwright Chrome profile on the Mac that Will logs into once (BACKLOG).
+- **Alerting stays outside the pipeline** (plan rule). The exact Edwin timer is proposed in
+  BACKLOG item 2.
+- **Yahoo API** re-checked: still 401 `additional_authorization_required`.
+
 ## 2026-11-24 (later): guillotine.db mirrors nfl.db; week-12 report
 
 Will: the guillotine league scores differently, so it gets its own mirror of the database.

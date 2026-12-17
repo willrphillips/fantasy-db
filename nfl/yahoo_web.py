@@ -5,8 +5,16 @@ sports.yahoo.com/developer/access; even approved access is read-only). So every 
 fact comes from the HTML pages below, parsed with `yhtml`. `yahoo_api.py` stays on disk,
 retired, in case the application is approved.
 
-Secret: `.secrets/yahoo_cookie.txt`, the raw `Cookie:` header from a logged-in browser
-request to football.fantasysports.yahoo.com. A dead cookie raises CookieDead.
+Secrets (2026-12-16 rework, because every pasted cookie died in 6 to 9 days):
+  `.secrets/yahoo_cookie.txt`   the SEED: the raw `Cookie:` header Will copies from a logged-in
+                                browser request to football.fantasysports.yahoo.com.
+  `.secrets/yahoo_cookies.json` the LIVE JAR, written by this module. Every Set-Cookie Yahoo
+                                returns on a good page (rotated T/Y/A1S/GUC...) is saved here,
+                                so the session refreshes itself instead of aging out.
+A seed newer than the jar wins (Will pasted a fresh one): the jar is rebuilt from it.
+`python -m nfl.yahoo_web keepalive` (launchd `nfl-keepalive`, daily) touches the league page,
+saves the jar and writes a `runs` row, so /status knows the cookie state every day.
+A dead cookie raises CookieDead. Values are never logged; only cookie names.
 
 Pages (all under https://football.fantasysports.yahoo.com/f1/{league}):
   /                          standings table: team_id + name for every team; current week
@@ -19,16 +27,21 @@ player_key is `p.{yahoo_id}`; the API game-key prefix is not on the site and not
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import sys
 import time
+from http.cookiejar import Cookie
 
 import requests
+from requests.cookies import RequestsCookieJar, create_cookie
 
-from .common import LEAGUE_ID, REPO, log, read_secret_text
+from .common import LEAGUE_ID, REPO, SECRETS, log, now_utc, read_secret_text
 from . import yhtml
 
-COOKIE_FILE = "yahoo_cookie.txt"
+COOKIE_FILE = "yahoo_cookie.txt"   # the seed Will pastes
+JAR_FILE = "yahoo_cookies.json"    # the live jar this module keeps current
 BASE = f"https://football.fantasysports.yahoo.com/f1/{LEAGUE_ID}"
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/128.0 Safari/537.36")
@@ -52,6 +65,70 @@ class CookieDead(RuntimeError):
 
 
 COOKIE_ERROR = "cookie dead"  # every job's runs.error starts with this when the cookie is the cause
+
+
+# ------------------------------------------------------------ cookie jar
+
+def _seed_jar() -> RequestsCookieJar:
+    raw = read_secret_text(COOKIE_FILE)
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:].strip()
+    if not raw or raw.startswith("["):
+        raise CookieDead("cookie file is empty or still the placeholder")
+    jar = RequestsCookieJar()
+    for part in raw.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            jar.set_cookie(create_cookie(name, value, domain=".yahoo.com", path="/"))
+    if not len(jar):
+        raise CookieDead("cookie file holds no name=value pairs")
+    return jar
+
+
+def _cookie_to_dict(c: Cookie) -> dict:
+    return {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
+            "expires": c.expires, "secure": c.secure,
+            "rest": {k: v for k, v in getattr(c, "_rest", {}).items() if isinstance(v, (str, type(None)))}}
+
+
+def load_jar():
+    """(jar, seed_mtime). The jar file wins unless the seed file is newer than its seed."""
+    seed = SECRETS / COOKIE_FILE
+    jp = SECRETS / JAR_FILE
+    seed_mtime = seed.stat().st_mtime if seed.exists() else 0.0
+    if jp.exists():
+        try:
+            d = json.loads(jp.read_text(encoding="utf-8"))
+            if float(d.get("seed_mtime", 0)) >= seed_mtime:
+                jar = RequestsCookieJar()
+                for c in d.get("cookies", []):
+                    jar.set_cookie(create_cookie(
+                        c["name"], c["value"], domain=c["domain"], path=c.get("path") or "/",
+                        expires=c.get("expires"), secure=bool(c.get("secure")), rest=c.get("rest") or {}))
+                jar.clear_expired_cookies()
+                if len(jar):
+                    return jar, float(d.get("seed_mtime", 0))
+        except (ValueError, KeyError, TypeError) as e:
+            log.warning("yahoo_web: jar file unreadable (%s); reseeding from %s", e, COOKIE_FILE)
+    return _seed_jar(), seed_mtime
+
+
+def save_jar(jar, seed_mtime: float) -> None:
+    """Atomic, 0600. Called only after a page that was NOT a login redirect, so a hiccup at
+    Yahoo can never overwrite a good session with a logged-out one."""
+    jp = SECRETS / JAR_FILE
+    tmp = jp.with_suffix(".json.tmp")
+    data = {"seed_mtime": seed_mtime, "saved_at": now_utc(),
+            "cookies": [_cookie_to_dict(c) for c in jar]}
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, jp)
+
+
+def _snapshot(jar) -> dict:
+    return {(c.domain, c.path, c.name): (c.value, c.expires) for c in jar}
 
 
 def player_key(yahoo_id) -> str:
@@ -95,22 +172,36 @@ def parse_player_cell(cell) -> dict:
 class YahooWeb:
     def __init__(self, league_id: int = None):
         self.base = f"https://football.fantasysports.yahoo.com/f1/{league_id or LEAGUE_ID}"
-        cookie = read_secret_text(COOKIE_FILE)
-        if not cookie or cookie.startswith("["):
-            raise CookieDead("cookie file is empty or still the placeholder")
+        # The cookies ride in the session jar, never a static Cookie header: a static header
+        # overrides the jar, so every Set-Cookie Yahoo sent was dropped and the session aged
+        # out in about a week (root cause found 2026-12-16).
+        jar, self._seed_mtime = load_jar()
         self.s = requests.Session()
-        self.s.headers.update({"User-Agent": UA, "Cookie": cookie,
-                               "Accept-Language": "en-US,en;q=0.9"})
+        self.s.cookies = jar
+        self.s.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
+                               "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
         self._n = 0
+        self.refreshed = set()  # cookie names Yahoo rotated during this process
 
     def get(self, path: str, params: dict = None) -> str:
         if self._n:
             time.sleep(PAUSE_S)
         self._n += 1
+        before = _snapshot(self.s.cookies)
         r = self.s.get(f"{self.base}{path}", params=params, timeout=60, allow_redirects=True)
-        if "login.yahoo.com" in r.url or r.status_code in (401, 403):
+        if "login.yahoo.com" in r.url or "guce.yahoo.com" in r.url or r.status_code in (401, 403):
             raise CookieDead(f"redirected to login ({r.url[:60]}); cookie is dead")
         r.raise_for_status()
+        after = _snapshot(self.s.cookies)
+        changed = {k[2] for k, v in after.items() if before.get(k) != v}
+        if changed or self._n == 1:
+            self.refreshed |= changed
+            try:
+                save_jar(self.s.cookies, self._seed_mtime)
+            except OSError as e:  # never fail a data pull over the jar write
+                log.warning("yahoo_web: could not save cookie jar: %s", e)
+            if changed:
+                log.info("yahoo_web: Yahoo refreshed cookies %s; jar saved", ",".join(sorted(changed)))
         return r.text
 
     # ------------------------------------------------------------ league
@@ -239,9 +330,42 @@ class YahooWeb:
         return out
 
 
+def keepalive() -> int:
+    """One light page load so Yahoo keeps rotating the session; writes a `runs` row
+    (job 'keepalive') that /status reads. Exit 1 when the cookie is dead."""
+    from .common import Run
+    from .db import init
+    conn = init()
+    with Run(conn, "keepalive") as r:
+        try:
+            y = YahooWeb()
+            y.get("")
+        except CookieDead as e:
+            r.fail(f"{COOKIE_ERROR}: keep-alive page load failed ({e})")
+            return 1
+        r.rows = 1
+        r.note("refreshed: " + (",".join(sorted(y.refreshed)) or "none"))
+    return 0
+
+
+def cookie_report() -> None:
+    """Names, domains and expiry of the live jar. Never values."""
+    jar, seed_mtime = load_jar()
+    now = time.time()
+    print(f"seed mtime {time.strftime('%Y-%m-%d %H:%M', time.localtime(seed_mtime))}, {len(jar)} cookies")
+    for c in sorted(jar, key=lambda c: (c.expires or 0)):
+        left = f"{(c.expires - now) / 86400:7.1f} d" if c.expires else "session"
+        print(f"  {c.name:28} {c.domain:24} {left}")
+
+
 if __name__ == "__main__":
-    y = YahooWeb()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "standings"
+    if cmd == "keepalive":
+        sys.exit(keepalive())
+    if cmd == "cookies":
+        cookie_report()
+        sys.exit(0)
+    y = YahooWeb()
     if cmd == "standings":
         print(y.standings())
     elif cmd == "settings":
